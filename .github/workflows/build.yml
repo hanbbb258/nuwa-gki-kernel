@@ -21,6 +21,9 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache /usr/local/.ghcup || true
           sudo docker image prune -af || true
+          # GitHub 官方 runner 自带一个已启用的 /swapfile，直接 fallocate 会报 Text file busy
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
           sudo fallocate -l 8G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
