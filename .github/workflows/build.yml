@@ -1,0 +1,133 @@
+name: Build nuwa Minimal Droidspaces GKI Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Config profile: full (basic + docker/net/xattr) or minimal (basic 5 only)'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - minimal
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Prepare disk and 8GB swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache /usr/local/.ghcup || true
+          sudo docker image prune -af || true
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          df -h
+          free -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libncurses-dev libssl-dev \
+            libelf-dev dwarves python3 python-is-python3 cpio zstd curl git binutils
+
+      - name: Fetch exact ACK 5.15.194 source & clang-r450784e
+        run: |
+          mkdir -p kernel-src toolchain
+          curl -fL --retry 3 "https://android.googlesource.com/kernel/common/+archive/f4321180a3973d19b626b3eef51871199e4e1fac.tar.gz" -o kernel.tar.gz
+          tar -xzf kernel.tar.gz -C kernel-src
+          rm -f kernel.tar.gz
+
+          git clone --depth=1 --filter=blob:none --sparse -b android13-release \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang-repo
+          git -C clang-repo sparse-checkout set clang-r450784e
+          mv clang-repo/clang-r450784e toolchain/
+          rm -rf clang-repo
+          ./toolchain/clang-r450784e/bin/clang --version
+
+      - name: Stage 1 - Build baseline kernel from device /proc/config.gz
+        run: |
+          mkdir -p out-base logs
+          cp configs/device-config.txt out-base/.config
+          cd kernel-src
+          ./scripts/config --file ../out-base/.config \
+            --set-str LOCALVERSION "-android13-8-00019-gf4321180a397-ab15212794" \
+            -d LOCALVERSION_AUTO \
+            -d TRIM_UNUSED_KSYMS \
+            --set-str UNUSED_KSYMS_WHITELIST "" \
+            -d LTO_CLANG_FULL \
+            -e LTO_CLANG_THIN
+
+          export PATH="${GITHUB_WORKSPACE}/toolchain/clang-r450784e/bin:${PATH}"
+          MK="make -j$(nproc) O=../out-base ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-"
+          $MK olddefconfig
+          cp ../out-base/.config ../logs/baseline.config
+          $MK Image modules 2>&1 | tee ../logs/stage1_baseline.log
+          test -s ../out-base/Module.symvers
+          python3 "${GITHUB_WORKSPACE}/scripts/check_kmi.py" ../out-base/Module.symvers "${GITHUB_WORKSPACE}/configs/vendor_crcs.txt" | tee ../logs/kmi_stage1.txt
+
+      - name: Stage 2 - Apply KABI patch & minimal Droidspaces config
+        run: |
+          mkdir -p out-cand
+          cp -a out-base/. out-cand/
+          cd kernel-src
+          patch -p1 < "${GITHUB_WORKSPACE}/patches/001-gki-sysvipc-kabi.patch"
+
+          if [ "${{ inputs.profile }}" = "minimal" ]; then
+            SYMS="SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS"
+          else
+            SYMS="SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS USER_NS NETFILTER_XT_MATCH_ADDRTYPE BRIDGE_NETFILTER IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN TMPFS_XATTR TMPFS_POSIX_ACL"
+          fi
+          echo "Enabling Droidspaces symbols: $SYMS"
+          for sym in $SYMS; do
+            ./scripts/config --file ../out-cand/.config -e "$sym"
+          done
+
+          export PATH="${GITHUB_WORKSPACE}/toolchain/clang-r450784e/bin:${PATH}"
+          MK="make -j$(nproc) O=../out-cand ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-"
+          $MK olddefconfig
+          cp ../out-cand/.config ../logs/candidate.config
+          diff -u ../logs/baseline.config ../logs/candidate.config > ../logs/config.diff || true
+          cat ../logs/config.diff
+
+          # Verify required symbols survived olddefconfig & KABI constraints
+          for sym in $SYMS; do
+            grep -q "^CONFIG_${sym}=y$" ../out-cand/.config || { echo "MISSING CONFIG_${sym}=y"; exit 1; }
+          done
+          grep -q "^# CONFIG_CFS_BANDWIDTH is not set$" ../out-cand/.config
+          grep -q "^# CONFIG_CGROUP_PIDS is not set$" ../out-cand/.config
+          grep -q "^CONFIG_MODVERSIONS=y$" ../out-cand/.config
+          grep -q "^CONFIG_MODULE_SIG=y$" ../out-cand/.config
+
+          $MK Image modules 2>&1 | tee ../logs/stage2_candidate.log
+          test -s ../out-cand/Module.symvers
+          echo "=== UTSRELEASE ===" | tee ../logs/kmi_stage2.txt
+          cat ../out-cand/include/generated/utsrelease.h | tee -a ../logs/kmi_stage2.txt
+          python3 "${GITHUB_WORKSPACE}/scripts/check_kmi.py" \
+            ../out-cand/Module.symvers \
+            "${GITHUB_WORKSPACE}/configs/vendor_crcs.txt" \
+            ../out-base/Module.symvers | tee -a ../logs/kmi_stage2.txt
+
+      - name: Package kernel deliverable
+        run: |
+          mkdir -p deliverables
+          cp out-cand/arch/arm64/boot/Image deliverables/Image
+          sha256sum deliverables/Image > deliverables/Image.sha256
+          cp logs/config.diff logs/kmi_stage1.txt logs/kmi_stage2.txt logs/baseline.config logs/candidate.config deliverables/
+          ls -lh deliverables/
+
+      - name: Upload deliverables & logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nuwa-minimal-kernel-${{ inputs.profile }}
+          path: |
+            deliverables/*
+            logs/*.log
+          retention-days: 14
