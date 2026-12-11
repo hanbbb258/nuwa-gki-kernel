@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'Config profile: full (basic + docker/net/xattr) or minimal (basic 5 only)'
+        description: 'Config profile: minimal (basic 5 only, ABI-safe) or full (basic + docker/net/xattr, breaks vendor KMI)'
         required: true
-        default: 'full'
+        default: 'minimal'
         type: choice
         options:
           - full
@@ -56,7 +56,9 @@ jobs:
           ./toolchain/clang-r450784e/bin/clang --version
 
       - name: Stage 1 - Build baseline kernel from device /proc/config.gz
+        shell: bash
         run: |
+          set -o pipefail
           mkdir -p out-base logs
           cp configs/device-config.txt out-base/.config
           cd kernel-src
@@ -77,7 +79,9 @@ jobs:
           python3 "${GITHUB_WORKSPACE}/scripts/check_kmi.py" ../out-base/Module.symvers "${GITHUB_WORKSPACE}/configs/vendor_crcs.txt" | tee ../logs/kmi_stage1.txt
 
       - name: Stage 2 - Apply KABI patch & minimal Droidspaces config
+        shell: bash
         run: |
+          set -o pipefail
           mkdir -p out-cand
           cp -a out-base/. out-cand/
           cd kernel-src
