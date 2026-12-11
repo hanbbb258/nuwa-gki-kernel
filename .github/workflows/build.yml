@@ -42,16 +42,17 @@ jobs:
 
       - name: Fetch exact ACK 5.15.194 source & clang-r450784e
         run: |
-          mkdir -p kernel-src toolchain
+          mkdir -p kernel-src toolchain/clang-r450784e
           curl -fL --retry 3 "https://android.googlesource.com/kernel/common/+archive/f4321180a3973d19b626b3eef51871199e4e1fac.tar.gz" -o kernel.tar.gz
           tar -xzf kernel.tar.gz -C kernel-src
           rm -f kernel.tar.gz
 
-          git clone --depth=1 --filter=blob:none --sparse -b android13-release \
-            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang-repo
-          git -C clang-repo sparse-checkout set clang-r450784e
-          mv clang-repo/clang-r450784e toolchain/
-          rm -rf clang-repo
+          # clang-r450784e 存在于 android14-release 分支（android13-release 只有 r450784d），用 gitiles 归档直取，避免稀疏 clone
+          curl -fL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r450784e.tar.gz" \
+            -o clang.tar.gz
+          tar -xzf clang.tar.gz -C toolchain/clang-r450784e
+          rm -f clang.tar.gz
           ./toolchain/clang-r450784e/bin/clang --version
 
       - name: Stage 1 - Build baseline kernel from device /proc/config.gz
